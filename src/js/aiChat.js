@@ -119,6 +119,195 @@ export class AiChatEngine {
     this.speechSynthesis.speak(utterance);
   }
 
+  /* ======================================================================
+     VOICE ECHO (record the user's real voice -> play back pitch-shifted)
+     Triple-tap mic mode. No speech-to-text and no TTS: we record the
+     actual microphone audio, detect when the person stops talking, then
+     play the recording back with a raised pitch so it sounds thin.
+     ====================================================================== */
+  startVoiceEcho({ onListening, onSpeechStart, onPlayback, onDone, onError } = {}) {
+    if (this.echoSession) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+      if (onError) onError('unsupported');
+      return;
+    }
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    if (ctx.resume) ctx.resume().catch(() => {});
+
+    const session = {
+      ctx, stream: null, recorder: null, chunks: [], timer: null,
+      finished: false, heardSpeech: false, cancelled: false,
+      finish: null
+    };
+    this.echoSession = session;
+    this.isListening = true;
+
+    const cleanup = () => {
+      if (session.timer) clearInterval(session.timer);
+      if (session.stream) session.stream.getTracks().forEach(t => t.stop());
+      this.echoSession = null;
+      this.isListening = false;
+    };
+
+    navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    }).then((stream) => {
+      if (session.cancelled) {
+        stream.getTracks().forEach(t => t.stop());
+        ctx.close().catch(() => {});
+        return;
+      }
+      session.stream = stream;
+
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      const buf = new Float32Array(analyser.fftSize);
+
+      let mimeType = '';
+      for (const m of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg']) {
+        if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) { mimeType = m; break; }
+      }
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      session.recorder = recorder;
+      recorder.ondataavailable = (e) => { if (e.data && e.data.size) session.chunks.push(e.data); };
+
+      recorder.onstop = async () => {
+        const heard = session.heardSpeech;
+        const blob = new Blob(session.chunks, { type: recorder.mimeType || mimeType || 'audio/webm' });
+        const playCtx = ctx;
+        cleanup();
+        if (session.cancelled) { playCtx.close().catch(() => {}); return; }
+        if (!heard) {
+          playCtx.close().catch(() => {});
+          if (onError) onError('no-speech');
+          return;
+        }
+        try {
+          const arr = await blob.arrayBuffer();
+          const decoded = await new Promise((res, rej) => {
+            const p = playCtx.decodeAudioData(arr, res, rej);
+            if (p && p.then) p.then(res, rej);
+          });
+          if (onPlayback) onPlayback();
+          this.playThinVoice(playCtx, decoded, onDone);
+        } catch (err) {
+          playCtx.close().catch(() => {});
+          if (onError) onError('decode-failed');
+        }
+      };
+
+      // ---- Voice activity detection: stop ~1s after the person stops talking
+      const startedAt = performance.now();
+      let noiseFloor = 0.004;
+      let calibrated = 0;
+      let speechMs = 0;
+      let lastLoud = 0;
+      const TICK = 50;
+
+      session.finish = () => {
+        if (session.finished) return;
+        session.finished = true;
+        if (recorder.state !== 'inactive') {
+          try { recorder.stop(); } catch (e) {}
+        }
+      };
+
+      recorder.start(200);
+      if (onListening) onListening();
+
+      session.timer = setInterval(() => {
+        analyser.getFloatTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+        const rms = Math.sqrt(sum / buf.length);
+        const now = performance.now();
+        const elapsed = now - startedAt;
+
+        if (elapsed < 400) { // calibrate ambient noise
+          noiseFloor = (noiseFloor * calibrated + rms) / (calibrated + 1);
+          calibrated++;
+          return;
+        }
+        const threshold = Math.max(0.02, noiseFloor * 3.5);
+
+        if (rms > threshold) {
+          speechMs += TICK;
+          lastLoud = now;
+          if (!session.heardSpeech && speechMs >= 150) {
+            session.heardSpeech = true;
+            if (onSpeechStart) onSpeechStart();
+          }
+        }
+
+        if (session.heardSpeech && now - lastLoud > 1000) session.finish();   // finished talking
+        else if (!session.heardSpeech && elapsed > 7000) session.finish();     // nobody spoke
+        else if (elapsed > 15000) session.finish();                            // hard cap
+      }, TICK);
+    }).catch((err) => {
+      cleanup();
+      ctx.close().catch(() => {});
+      if (onError) onError(err && err.name === 'NotAllowedError' ? 'not-allowed' : 'mic-failed');
+    });
+  }
+
+  /** Play a recorded buffer back with a raised pitch + thin (high-passed) tone. */
+  playThinVoice(ctx, decoded, onDone) {
+    // Trim leading/trailing silence so the echo starts right away.
+    const data = decoded.getChannelData(0);
+    const sr = decoded.sampleRate;
+    const thr = 0.015;
+    let first = 0, last = data.length - 1;
+    while (first < data.length && Math.abs(data[first]) < thr) first++;
+    while (last > first && Math.abs(data[last]) < thr) last--;
+    const startSec = Math.max(0, first / sr - 0.12);
+    const endSec = Math.min(decoded.duration, last / sr + 0.2);
+
+    const PITCH = 1.75; // >1 = higher/thinner (and a bit faster)
+    const src = ctx.createBufferSource();
+    src.buffer = decoded;
+    src.playbackRate.value = PITCH;
+
+    const highpass = ctx.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.value = 450; // remove body -> thin voice
+
+    const shelf = ctx.createBiquadFilter();
+    shelf.type = 'highshelf';
+    shelf.frequency.value = 2500;
+    shelf.gain.value = 4;
+
+    const gain = ctx.createGain();
+    gain.gain.value = 1.6;
+
+    src.connect(highpass);
+    highpass.connect(shelf);
+    shelf.connect(gain);
+    gain.connect(ctx.destination);
+
+    src.onended = () => {
+      ctx.close().catch(() => {});
+      if (onDone) onDone();
+    };
+    src.start(0, startSec, Math.max(0.1, endSec - startSec));
+  }
+
+  cancelVoiceEcho() {
+    const s = this.echoSession;
+    if (!s) return;
+    if (s.heardSpeech && s.finish) { s.finish(); return; } // play what we have so far
+    s.cancelled = true;
+    if (s.timer) clearInterval(s.timer);
+    if (s.recorder && s.recorder.state !== 'inactive') { try { s.recorder.stop(); } catch (e) {} }
+    if (s.stream) s.stream.getTracks().forEach(t => t.stop());
+    s.ctx.close().catch(() => {});
+    this.echoSession = null;
+    this.isListening = false;
+  }
+
   async processMessage(userMessage) {
     const text = userMessage.trim();
     if (!text) {

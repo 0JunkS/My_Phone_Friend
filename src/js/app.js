@@ -189,35 +189,42 @@ class App {
   }
 
   /**
-   * Triple-tap mic trigger for overlay mode. Reuses the exact same
-   * AiChatEngine (memory lookup, persona replies, optional Gemini) as
-   * the in-app chat modal — the only difference is the reply is shown
-   * via the character's speech bubble instead of the (hidden, in
-   * overlay mode) chat modal UI.
+   * Triple-tap mic trigger for overlay mode. Records the person's real
+   * voice (MediaRecorder), waits until they stop talking, then plays the
+   * recording back pitch-shifted so the pet "repeats" it in a thin voice.
+   * Triple-tap again while recording to stop early and hear it.
    */
   startOverlayMicListening() {
     if (!this.aiChat) return;
-    if (this.aiChat.isListening) {
-      this.aiChat.stopListening();
+    if (this.aiChat.echoSession) {
+      this.aiChat.cancelVoiceEcho();
       return;
     }
 
-    this.character.setState(CHARACTER_STATES.HAPPY, 8000);
-    this.character.say('말씀하세요! 듣고 있어요 🎙️✨', 2500);
+    this.character.setState(CHARACTER_STATES.HAPPY, 12000);
+    this.character.say('말씀하세요! 듣고 있어요 🎙️', 2500);
 
-    this.aiChat.startListening(
-      (transcript) => {
-        this.character.say(`"${transcript}"`, 1800);
-        setTimeout(() => this.aiChat.processMessage(transcript), 1400);
+    // Record the person's real voice, then play it back thin & high-pitched.
+    this.aiChat.startVoiceEcho({
+      onSpeechStart: () => {
+        this.character.say('🎧 듣는 중...', 2500);
       },
-      () => {},
-      (err) => {
+      onPlayback: () => {
+        this.character.lastSpeechTime = Date.now();
+        this.character.petCare(5);
+        this.character.setState(CHARACTER_STATES.HAPPY, 8000);
+        this.character.say('따라 말할게요~ 🍌✨', 3000);
+      },
+      onDone: () => {},
+      onError: (err) => {
         const msg = err === 'no-speech'
           ? '아무 소리도 안 들렸어요! 다시 세 번 눌러주세요 🎙️'
-          : '이 기기에서는 음성 인식을 사용할 수 없어요 😢';
+          : err === 'not-allowed'
+            ? '마이크 권한을 허용해주세요 🎙️'
+            : '이 기기에서는 녹음을 사용할 수 없어요 😢';
         this.character.say(msg, 3000);
       }
-    );
+    });
   }
 
   /* ========================================================================
